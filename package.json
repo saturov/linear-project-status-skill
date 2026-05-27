@@ -1,0 +1,7 @@
+{
+  "name": "linear-project-status-skill",
+  "version": "1.0.0",
+  "description": "OpenCode skill — Linear project status updater from dev sync meetings",
+  "type": "module",
+  "main": ".opencode/plugins/linear-project-status-skill.js"
+}
