@@ -73,10 +73,18 @@ async function fetchLinearData(teamSlug: string) {
             slugId
             url
             state
+            targetDate
+            startDate
             lead {
               id
               name
               displayName
+            }
+            initiatives {
+              nodes {
+                id
+                name
+              }
             }
           }
         }
@@ -283,8 +291,15 @@ function extractSurname(fullName: string): string {
 }
 
 // Processing functions
-function processDeadline(milestoneNodes: any[]) {
-  if (milestoneNodes.length === 0 || !milestoneNodes[0].targetDate) {
+function processDeadline(milestoneNodes: any[], projectTargetDate: string | null) {
+  // Use project.targetDate as fallback if no milestones
+  let targetDateStr: string | null = projectTargetDate;
+
+  if (milestoneNodes.length > 0 && milestoneNodes[0].targetDate) {
+    targetDateStr = milestoneNodes[0].targetDate;
+  }
+
+  if (!targetDateStr) {
     return {
       deadlineText: null,
       deadlineStatus: null,
@@ -292,7 +307,7 @@ function processDeadline(milestoneNodes: any[]) {
     };
   }
 
-  const targetDate = new Date(milestoneNodes[0].targetDate);
+  const targetDate = new Date(targetDateStr);
   const today = new Date();
   const diffTime = targetDate.getTime() - today.getTime();
   const daysRemaining = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
@@ -383,7 +398,7 @@ async function main() {
   const nameMapping = loadNameMapping();
 
   const projectDrafts = projects.map((project: any, index: number) => {
-    const deadline = processDeadline(project.milestones.nodes);
+    const deadline = processDeadline(project.milestones.nodes, project.targetDate || null);
     const issues = processIssuesByState(project.issues.nodes);
     const updateHistory = processUpdateHistory(project.projectUpdates.nodes, today);
     const previousHealth = updateHistory.length > 0 ? updateHistory[0].health as any : null;
@@ -402,11 +417,17 @@ async function main() {
       leadSurname = nameParts[nameParts.length - 1].toUpperCase();
     }
 
+    // Extract initiatives
+    const initiatives = project.initiatives?.nodes?.map((i: any) => i.name) || [];
+
     return {
       globalIndex: index + 1,
       projectId: project.id,
       projectName: project.name,
       projectUrl: project.url,
+      targetDate: project.targetDate || null,
+      startDate: project.startDate || null,
+      initiatives,
       leadName,
       leadFullName,
       leadSurname,
