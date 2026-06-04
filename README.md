@@ -4,9 +4,8 @@
 
 ## Как это работает
 
-1. **Transcript источника** — три варианта получения transcript'а встречи:
-   - **Read.AI OAuth API** (рекомендуется) — скрипт получает transcript через Read.AI REST API с OAuth-авторизацией
-   - **Read.AI MCP** (в разработке) — LLM получает transcript через MCP-тулы
+1. **Transcript источника** — получение transcript'а встречи:
+   - **Read.AI MCP** (основной) — LLM получает transcript через MCP-тулы (`get_meeting_by_id`, `get_meeting_transcript`) и сохраняет в файл
    - **Manual fallback** — пользователь копирует transcript вручную и сохраняет в `/tmp/transcript.txt`
 2. **Linear GraphQL Script** — скрипт `collect-status-data.ts` собирает данные из Linear API:
    - Активные проекты команды
@@ -28,18 +27,13 @@
 export LINEAR_API_KEY="lin_api_..."
 ```
 
-### 2. Read.AI Token (опционально, но рекомендуется)
+### 2. Read AI MCP сервер (обязательно)
 
-Для автоматического получения transcript'ов:
+Настрой Read AI MCP для получения transcript'ов встреч:
 
-1. Зарегистрируй OAuth-клиент (скрипт сделает это автоматически при первом запуске)
-2. Получи `access_token` через browser-based OAuth flow
-3. Добавь в `~/.zshrc`:
-```bash
-export READ_AI_TOKEN="readai_..."
-```
-
-**Без токена:** скрипт запустит интерактивный OAuth flow или предложит manual fallback.
+1. Установи MCP сервер для Read.AI
+2. Авторизуйся через OAuth flow при первом запуске
+3. Проверь доступность тулов: `get_meeting_by_id`, `get_meeting_transcript`
 
 ### 3. Установи skill
 
@@ -53,15 +47,16 @@ ln -s /path/to/linear-project-status-skill/skills/linear-project-status-skill ~/
 Пользователь: "обнови статусы команды Agent, встреча: https://app.read.ai/analytics/meetings/01JVXYZ"
 
 LLM workflow:
-1. bash run.sh collect --team "Agent" --meeting-id "01JVXYZ"
-   - Извлекает MEETING_ID из URL
-   - Пытается получить transcript через Read.AI OAuth API
-   - Если токен недоступен → просит пользователя скопировать transcript вручную
+1. LLM получает transcript через Read AI MCP (get_meeting_transcript)
+   - Сохраняет в /tmp/transcript.txt
+2. bash run.sh collect --team "Agent" --transcript-file /tmp/transcript.txt
    - Собирает данные из Linear (проекты, milestones, issues, updates)
-2. LLM пишет черновики (3 блока на проект: Девсинк / Задачи и статусы / Сроки)
-3. Показывает черновики пользователю
-4. Пользователь: "публикуй все" или "1, 3" или "исправь 2: ..."
-5. bash run.sh publish --updates '[{projectId, health, body}, ...]'
+   - Загружает transcript из файла
+   - Возвращает pre-structured JSON
+3. LLM пишет черновики (3 блока на проект: Девсинк / Задачи и статусы / Сроки)
+4. Показывает черновики пользователю
+5. Пользователь: "публикуй все" или "1, 3" или "исправь 2: ..."
+6. bash run.sh publish --updates '[{projectId, health, body}, ...]'
 ```
 
 ### Manual transcript fallback
