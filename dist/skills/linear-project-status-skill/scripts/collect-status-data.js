@@ -160,6 +160,13 @@ async function refreshAccessToken(credentials) {
 }
 async function getAccessToken() {
     try {
+        // 1. Проверяем READ_AI_TOKEN из переменных окружения (приоритетный способ)
+        const envToken = process.env.READ_AI_TOKEN;
+        if (envToken) {
+            console.error('✅ Using READ_AI_TOKEN from environment');
+            return envToken;
+        }
+        // 2. Пытаемся использовать OAuth credentials из файла
         if (!fs.existsSync(READAI_CREDENTIALS_FILE)) {
             console.error('⚠️  No Read.AI credentials found. Starting OAuth setup...\n');
             const client = await registerOAuthClient();
@@ -168,6 +175,7 @@ async function getAccessToken() {
             await saveCredentialsToDisk(client.client_id, client.client_secret, tokens);
             return tokens.access_token;
         }
+        // 3. Читаем и обновляем credentials из файла
         const credentials = JSON.parse(fs.readFileSync(READAI_CREDENTIALS_FILE, 'utf-8'));
         const now = Date.now();
         const bufferMs = 5 * 60 * 1000; // 5 minute buffer

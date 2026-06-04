@@ -14,7 +14,11 @@ Meeting ID извлекается из URL: `https://app.read.ai/analytics/meeti
 
 ### Data Source
 
-Единственный источник данных — скрипт `scripts/collect-status-data.ts`. Он делает параллельные запросы к Read.AI REST API и Linear GraphQL API, выводит **pre-structured JSON** в stdout. Никаких MCP-тулов скилл не использует.
+Данные поступают из двух источников:
+1. **Read AI MCP** — LLM получает transcript встречи через MCP-тулы и сохраняет в файл
+2. **Linear GraphQL API** — скрипт `scripts/collect-status-data.ts` собирает проекты, задачи, дедлайны и выводит **pre-structured JSON** в stdout
+
+LLM передаёт transcript скрипту через `--transcript-file`.
 
 ### Collect Output Schema (JSON from collect script)
 
@@ -23,11 +27,8 @@ interface CollectOutput {
   organization: { urlKey: string };
   team: { name: string };
   meeting: {
-    source: "readai" | "manual" | "none";
-    transcript: string | null;
-    summary: string | null;
-    topics: string[];
-    action_items: string[];
+    source: "mcp" | "none";
+    transcript: string | null;  // получен через Read AI MCP и передан через --transcript-file
   };
   generatedAt: string; // "DD MMMM YYYY" на русском
   projects: ProjectDraftData[];
@@ -162,7 +163,7 @@ In Progress: 2, Todo: 1.
 
 ```typescript
 interface ScriptError {
-  error: "LINEAR_API_KEY_NOT_SET" | "INVALID_ARGS" | "LINEAR_API_ERROR" | "READAI_API_ERROR" | "NO_ACTIVE_PROJECTS" | "UNEXPECTED_ERROR";
+  error: "LINEAR_API_KEY_NOT_SET" | "INVALID_ARGS" | "LINEAR_API_ERROR" | "NO_ACTIVE_PROJECTS" | "UNEXPECTED_ERROR";
   message: string;
 }
 ```
@@ -194,7 +195,7 @@ LLM **только**:
 
 **Что писать от себя (проза):**
 - Из `meeting.transcript` — извлечь конкретные факты, решения, блокеры по проекту
-- Из `meeting.summary`, `meeting.action_items` — ключевые достижения и следующие шаги
+- LLM также может запросить `summary`, `action_items` через Read AI MCP для контекста
 - Определить финальный `health` на основе transcript + deadline + history
 - Блок "Девсинк" — связный нарратив 2-4 предложения (не список)
 - Если проект не упоминался в transcript → "Проект не обсуждался на встрече."

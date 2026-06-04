@@ -1,153 +1,139 @@
-# linear-project-status-skill
+# Linear Project Status Skill
 
-OpenCode skill для актуализации статусов проектов в Linear после девсинков.
+Автоматическая генерация статусных апдейтов для Linear-проектов на основе transcript'ов девсинков из Read AI.
 
-## Что делает
+## Как это работает
 
-1. Читает транскрипт встречи через Read.AI REST API (или принимает вручную)
-2. Собирает данные по всем In Progress проектам команды в Linear (GraphQL API)
-3. TypeScript-скрипт возвращает pre-structured JSON: дедлайны, задачи, история, транскрипт
-4. LLM сопоставляет транскрипт с проектами и пишет черновики (только проза, 3 блока на проект)
-5. Показывает черновики в чате для review
-6. После подтверждения публикует через TypeScript-скрипт (GraphQL mutation)
+1. **Read AI MCP** — LLM получает transcript встречи через MCP-тулы (`get_meeting_by_id`, `get_meeting_transcript`)
+2. **Linear GraphQL Script** — скрипт `collect-status-data.ts` собирает данные из Linear API:
+   - Активные проекты команды
+   - Milestones → вычисляет `deadlineText` (просрочен/осталось N дней)
+   - Issues → группирует по статусам (`issuesByState`)
+   - Project updates → извлекает `updateHistory` (последние 5 с `daysAgo`)
+   - Загружает transcript из файла
+3. **Pre-structured JSON** — скрипт возвращает готовые данные, LLM не тратит токены на вычисления
+4. **LLM creative work** — сопоставляет transcript с проектами, определяет `health`, пишет 3 блока прозы
+5. **Публикация** — после подтверждения пользователя `publish-updates.ts` создаёт `projectUpdateCreate` mutation
 
-## Пример использования
+## Установка
 
-```
-обнови статусы проектов команды Agent
-встреча: https://app.read.ai/analytics/meetings/01JVXYZ...
-```
+### 1. Linear API Key
 
-## Prerequisites
-
-### 1. Linear API (обязательно)
+Получи ключ здесь: https://linear.app/settings/api
 
 Добавь в `~/.zshrc`:
-
 ```bash
 export LINEAR_API_KEY="lin_api_..."
 ```
 
-Получить токен: https://linear.app/settings/api
+### 2. Read AI MCP Server
 
-### 2. Read.AI API (опционально)
+Настрой MCP-сервер для Read.AI (OAuth-авторизация через настройки MCP).
 
-Для автоматического получения транскриптов встреч добавь в `~/.zshrc`:
-
-```bash
-export READ_AI_TOKEN="..."
-```
-
-Получить токен: https://api.read.ai/docs (требует план Pro или выше)
-
-**Fallback если `READ_AI_TOKEN` не установлен:**
-- Скилл попросит вставить текст транскрипта вручную в чат
-- Сохранит его в `/tmp/transcript.txt`
-- Перезапустит скрипт с `--transcript-file`
-
-## Установка
-
-### OpenCode
-
-В `~/.config/opencode/opencode.jsonc` добавь в `plugins`:
-
-```jsonc
-{
-  "plugins": [
-    "git@github.com:saturov/linear-project-status-skill.git"
-  ]
-}
-```
-
-### Claude Code
-
-Создай симлинк:
+### 3. Скопируй skill
 
 ```bash
-ln -s /path/to/cloned/repo/skills/linear-project-status-skill ~/.claude/skills/linear-project-status-skill
+cd ~/.claude/skills
+git clone <repo-url> linear-project-status-skill
 ```
 
-## Структура
+## Использование
+
+```
+Пользователь: "обнови статусы команды Agent, встреча: https://app.read.ai/analytics/meetings/01JVXYZ"
+
+LLM workflow:
+1. Read AI MCP → get_meeting_transcript(01JVXYZ) → сохраняет в /tmp/transcript.txt
+2. bash run.sh collect --team "Agent" --transcript-file /tmp/transcript.txt
+3. LLM пишет черновики (3 блока на проект: Девсинк / Задачи и статусы / Сроки)
+4. Показывает черновики пользователю
+5. Пользователь: "публикуй все" или "1, 3" или "исправь 2: ..."
+6. bash run.sh publish --updates '[{projectId, health, body}, ...]'
+```
+
+### Пример вывода
+
+```markdown
+### 1. **САРАЕВ. [Автообзвон](https://linear.app/acme/project/autoobzvon)** 🟡 (atRisk)
+
+**Девсинк:**
+На прошлой неделе запустили MVP-тестирование на 10 клиентах. 3 клиента не смогли 
+пройти сценарий до конца из-за ошибки в интеграции с CRM. Сейчас команда работает 
+над фиксом, ожидается завершение к пятнице.
+
+**Задачи и статусы:**
+In Progress: 3, Todo: 5, Done: 2.
+Последний апдейт 5 дней назад: atRisk → atRisk (без изменений).
+
+**Сроки:**
+Дедлайн 10 июня, осталось 14 дней.
+```
+
+## Структура проекта
 
 ```
 linear-project-status-skill/
-├── .opencode/plugins/linear-project-status-skill.js   — OpenCode plugin
-├── package.json                                        — npm scripts + dependencies
-├── tsconfig.json                                       — TypeScript config (ES2022 ESM)
-├── README.md
 ├── skills/linear-project-status-skill/
-│   ├── SKILL.md                                        — основной workflow
-│   ├── AGENTS.md                                       — правила безопасности
-│   ├── run.sh                                          — runner (resolves symlinks)
+│   ├── SKILL.md                      # Workflow и триггеры
+│   ├── AGENTS.md                     # Правила безопасности
+│   ├── run.sh                        # Запуск скриптов
+│   ├── scripts/
+│   │   ├── collect-status-data.ts   # Сбор данных из Linear + загрузка transcript
+│   │   └── publish-updates.ts       # Публикация апдейтов
 │   ├── config/
-│   │   └── name-mapping.json                           — маппинг имён Linear → полные имена
+│   │   └── name-mapping.json        # Маппинг display_name → полное имя
 │   ├── references/
-│   │   └── contracts.md                                — форматы данных и схемы
-│   ├── ai/
-│   │   └── design-doc.md                               — архитектурные решения
-│   └── scripts/
-│       ├── collect-status-data.ts                      — сбор данных (Read.AI + Linear)
-│       └── publish-updates.ts                          — публикация в Linear
-└── dist/                                               — compiled JS (npm run build)
+│   │   └── contracts.md             # Форматы данных (CollectOutput, PublishResult)
+│   └── ai/
+│       └── design-doc.md            # Архитектурные решения
+└── README.md
 ```
+
+## Безопасность
+
+- **Read.AI** — только через MCP-тулы (никаких прямых API-вызовов)
+- **Linear** — только через скрипты (никаких прямых GraphQL-запросов из LLM)
+- **Write-операции** — только `projectUpdateCreate` (никаких `createIssue`, `updateIssue`)
+- **Подтверждение** — публикации только после явного согласия пользователя
+- **Контекст** — работа только с указанной командой (не читать проекты других команд)
+- **Конфиденциальность** — не сохранять transcript'ы в файлы (только `/tmp/transcript.txt`)
+
+## Производительность
+
+| Метрика | Full MCP | MCP + Scripts |
+|---------|----------|---------------|
+| LLM rounds | 8+ (многократные MCP-вызовы) | 3 (transcript → collect → publish) |
+| API calls | 8+ (getTeams, getProjects × N, ...) | 1 MCP + 1 GraphQL batch |
+| Вычисления | LLM считает deadline, issues grouping | Скрипт (детерминированно) |
+| Токены | Много на повторные вычисления | Только на creative work |
+
+## Error Handling
+
+Скрипты возвращают JSON ошибки в stderr:
+```json
+{
+  "error": "LINEAR_API_KEY_NOT_SET",
+  "message": "Linear API key not found in environment"
+}
+```
+
+Возможные ошибки:
+- `LINEAR_API_KEY_NOT_SET` — не установлена переменная окружения
+- `INVALID_ARGS` — неверные аргументы командной строки
+- `TEAM_NOT_FOUND` — команда не найдена в Linear
+- `LINEAR_API_ERROR` — ошибка при запросе к Linear API
+- `NO_ACTIVE_PROJECTS` — у команды нет активных проектов
+- `UNEXPECTED_ERROR` — непредвиденная ошибка
+
+LLM парсит `error` для ветвления логики и транслирует `message` пользователю.
 
 ## Зависимости
 
-- **TypeScript-скрипты** с прямыми API-запросами (без MCP)
-- `graphql-request` для Linear GraphQL API
-- `AbortController` + retry (30s timeout, exponential backoff на 429/5xx)
-- Read.AI REST API (+ fallback на manual transcript)
+- **Read AI MCP сервер** — для получения transcript'ов встреч
+- **Linear API** — GraphQL endpoint, требуется `LINEAR_API_KEY`
+- **Node.js** ≥18 — для запуска TypeScript-скриптов
+- **graphql-request** — GraphQL клиент для Linear API
 
-## Архитектура
-
-**Script-Driven Pre-Structured Output + LLM Prose:**
-
-1. **Скрипт собирает данные** через параллельные API-запросы (Read.AI + Linear)
-2. **Скрипт возвращает pre-structured JSON**: вычисляет дедлайны, группирует задачи, извлекает историю апдейтов
-3. **LLM делает только creative**: сопоставляет транскрипт с проектами, определяет health, пишет прозу (3 блока на проект)
-4. **После confirm пользователя**: скрипт публикует через `projectUpdateCreate` mutation
-
-**LLM rounds: 3** (collect → drafts → publish). Было 8+ с MCP-версией.
-
-**Преимущества:**
-- **Скорость:** меньше LLM rounds, скрипт быстрее MCP-коллов
-- **Надёжность:** детерминированные вычисления (дедлайны, группировка) без галлюцинаций
-- **Экономия токенов:** LLM обрабатывает только то, что не может скрипт (проза + анализ)
-- **Без MCP:** не требует настроенных MCP-серверов Linear и Read.AI
-
-## Workflow
-
-1. **Collect:** `bash run.sh collect --meeting MEETING_ID --team TEAM_NAME`
-   - Параллельный fetch Read.AI + Linear
-   - Output: pre-structured JSON в stdout
-
-2. **LLM drafts:** сопоставление transcript + написание черновиков (только проза)
-
-3. **User review:** показать черновики, получить confirm ("публикуй все" / "1, 3" / "исправь 2: ...")
-
-4. **Publish:** `bash run.sh publish --updates '[{...}]'`
-   - GraphQL mutation `projectUpdateCreate`
-   - Output: JSON результата (success/error для каждого проекта)
-
-5. **Confirmation:** список опубликованных со ссылками
-
-## Пример черновика
-
-```markdown
-### 1. 🟡 **Автообзвон** (atRisk)
-
-**Девсинк:**
-Проект в работе, но есть риски. На прошлой неделе запустили MVP-тестирование
-на 10 клиентах, но 3 клиента не смогли пройти сценарий до конца из-за ошибки
-в интеграции с CRM. Сейчас команда работает над фиксом, ожидается завершение к пятнице.
-
-**Задачи и статусы:**
-In Progress: 2, Todo: 5, Done: 1.
-Последний апдейт 5 дней назад: atRisk (без изменений).
-
-Сроки: осталось 7 дней (дедлайн 20 июня)
-```
-
-## License
+## Лицензия
 
 MIT

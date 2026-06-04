@@ -65,7 +65,7 @@ function parseArgs() {
 // Linear API
 async function publishUpdate(client: GraphQLClient, update: Update): Promise<PublishResult> {
   const mutation = gql`
-    mutation CreateProjectUpdate($projectId: String!, $health: String!, $body: String!) {
+    mutation CreateProjectUpdate($projectId: String!, $health: ProjectUpdateHealthType!, $body: String!) {
       projectUpdateCreate(input: { projectId: $projectId, health: $health, body: $body }) {
         success
         projectUpdate {

@@ -3,19 +3,23 @@
 ## Purpose
 
 OpenCode skill для актуализации статусов проектов в Linear по итогам девсинков.
-Читает транскрипт из Read.AI REST API, собирает контекст из Linear GraphQL API через TypeScript-скрипты,
+Читает транскрипт через Read AI MCP, собирает контекст из Linear GraphQL API через TypeScript-скрипты,
 генерирует черновики апдейтов, публикует после явного confirm пользователя.
 
 ## Architecture
 
-### Script-Driven Pre-Structured Output + LLM Prose + Script Publish
+### MCP + Script-Driven Pre-Structured Output + LLM Prose + Script Publish
 
-Все данные собираются двумя TypeScript-скриптами через прямые API-запросы (GraphQL / REST).
+Данные поступают из двух источников:
+- **Read AI MCP** — LLM получает transcript встречи через MCP-тулы (`get_meeting_by_id`, `get_meeting_transcript`)
+- **Linear GraphQL API** — скрипт `scripts/collect-status-data.ts` собирает проекты, задачи, дедлайны и выводит **pre-structured JSON**
+
 LLM **только**:
-1. Сопоставляет транскрипт с проектами
-2. Определяет health на основе transcript + deadline + history
-3. Пишет прозу (3 блока на проект: Девсинк / Задачи и статусы / Сроки)
-4. Публикует через скрипт после confirm
+1. Получает transcript через Read AI MCP
+2. Сопоставляет transcript с проектами
+3. Определяет health на основе transcript + deadline + history
+4. Пишет прозу (3 блока на проект: Девсинк / Задачи и статусы / Сроки)
+5. Публикует через скрипт после confirm
 
 Почему pre-structured output:
 - **Скорость:** LLM не делает вычислений — просто подставляет готовые поля (deadline, issues by state, update history)
@@ -28,13 +32,14 @@ LLM **только**:
 ```
 User input (Read.AI URL + team name)
   ↓
-SKILL.md → Bash: bash run.sh collect --meeting "MEETING_ID" --team "Agent"
+LLM: Read AI MCP → get_meeting_transcript(MEETING_ID)
+  → сохраняет transcript в /tmp/transcript.txt
   ↓
-collect-status-data.ts (параллельные запросы):
-  ├─ Read.AI REST API: GET /meetings/{id}
-  │    → transcript, summary, topics, action_items
-  │    (READ_AI_TOKEN env; fallback: --transcript-file)
-  └─ Linear GraphQL API: team + projects(started) + updates(5) + issues + milestones(1)
+SKILL.md → Bash: bash run.sh collect --team "Agent" --transcript-file /tmp/transcript.txt
+  ↓
+collect-status-data.ts (Linear GraphQL batch + загрузка transcript из файла):
+  ├─ Linear GraphQL API: team + projects(started) + updates(5) + issues + milestones(1)
+  └─ Transcript загружается из файла (--transcript-file)
   ↓
 Трансформация в скрипте:
   - milestones → deadlineText ("просрочен на 3 дня (дедлайн 25 мая)")
@@ -61,17 +66,17 @@ stdout: JSON results [{projectId, success, error?}]
 LLM выводит список опубликованных со ссылками
 ```
 
-**LLM rounds: 2 (collect → drafts) + 1 (publish) = 3.** Было 8+ с MCP-версией.
+**LLM rounds: 3 (MCP transcript → collect → drafts → publish).**
 
 ### Key Design Decisions
 
 1. **Pre-structured JSON output.** Скрипт вычисляет всё детерминированное (deadline, issues grouping, previous health); LLM пишет только прозу.
 
-2. **Прямые API-запросы.** `graphql-request` для Linear (AbortController 30s + retry 1s/2s/4s на 429/5xx/timeout). `fetch` для Read.AI REST API.
+2. **Read AI MCP для transcript.** LLM получает transcript встречи через MCP-тулы Read AI. Это даёт полный transcript без ограничений API.
 
-3. **Read.AI first, fallback вручную.** Пробуем REST API с `READ_AI_TOKEN`, если недоступен/не установлен → просим вставить транскрипт в чат → сохраняем в `/tmp/transcript.txt` → перезапуск скрипта с `--transcript-file`.
+3. **Linear через скрипт.** GraphQL API через `graphql-request`. Скрипт делает batch-запрос за один round-trip.
 
-4. **Двухфазная запись.** Фаза 1 — только чтение (collect). Фаза 2 — запись (publish) только после explicit confirm. Никаких "тихих" публикаций.
+4. **Двухфазная запись.** Фаза 1 — только чтение (collect + MCP transcript). Фаза 2 — запись (publish) только после explicit confirm. Никаких "тихих" публикаций.
 
 5. **Единственная write-операция.** Только `projectUpdateCreate` через `publish-updates.ts`. Не создаём задачи, не редактируем issues.
 
@@ -87,9 +92,9 @@ LLM выводит список опубликованных со ссылкам
    - **Задачи и статусы:** из `issuesByState` + тренд из `updateHistory`
    - **Сроки:** из `deadlineText`
 
-9. **LINEAR_API_KEY + READ_AI_TOKEN из env.** Ключи в `~/.zshrc`, читаются через `process.env`.
+9. **LINEAR_API_KEY из env.** Ключ в `~/.zshrc`, читается через `process.env`. Read AI авторизуется через MCP OAuth.
 
-10. **Chat-only output.** Результат — текст в чате, без файлов (кроме tmp транскрипта при fallback).
+10. **Chat-only output.** Результат — текст в чате, без файлов (кроме tmp транскрипта для передачи скрипту).
 
 11. **Russian language.** Апдейты на русском. Названия проектов и задач — как в Linear.
 
@@ -100,14 +105,14 @@ LLM выводит список опубликованных со ссылкам
 ### Script Structure
 
 **Файлы:**
-- `scripts/collect-status-data.ts` — сбор данных из Read.AI + Linear
+- `scripts/collect-status-data.ts` — сбор данных из Linear + загрузка transcript из файла
 - `scripts/publish-updates.ts` — публикация в Linear
 
 **collect-status-data.ts:**
 ```
-├── parseArgs()                    — парсит --meeting-id, --team, --transcript-file
-├── fetchLinearData()              — GraphQL batch-запрос с retry + timeout
-├── fetchReadAIData()              — REST GET /meetings/{id} (или null если нет TOKEN)
+├── parseArgs()                    — парсит --team, --transcript-file
+├── fetchLinearData()              — GraphQL batch-запрос к Linear
+├── loadTranscript()               — загрузка transcript из файла (полученного через MCP)
 ├── processDeadline()              — milestone → deadlineText, deadlineStatus
 ├── processIssuesByState()         — issues → {"In Progress": 3, "Todo": 5}
 ├── processUpdateHistory()         — updates → updateHistory с daysAgo
@@ -124,10 +129,10 @@ LLM выводит список опубликованных со ссылкам
 **CLI:**
 ```bash
 # Collect (development)
-npm run collect:dev -- --meeting "MEETING_ID" --team "Agent"
+npm run collect:dev -- --team "Agent" --transcript-file /tmp/transcript.txt
 
 # Collect (production)
-bash run.sh collect --meeting "MEETING_ID" --team "Agent"
+bash run.sh collect --team "Agent" --transcript-file /tmp/transcript.txt
 
 # Publish (development)
 npm run publish:dev -- --updates '[{"projectId":"...","health":"onTrack","body":"..."}]'
@@ -155,7 +160,6 @@ Script выводит JSON в stderr:
 "INVALID_ARGS"
 "TEAM_NOT_FOUND"
 "LINEAR_API_ERROR"
-"READAI_API_ERROR"
 "NO_ACTIVE_PROJECTS"
 "UNEXPECTED_ERROR"
 ```
@@ -164,15 +168,13 @@ LLM читает `error` (для ветвления) + `message` (для пол�
 
 ### Performance
 
-| Metric | Before (MCP) | After (Scripts) |
+| Metric | Before (full MCP) | After (MCP + Scripts) |
 |---|---|---|
-| API calls | 8+ MCP calls (getTeams, getProjects × N, getUpdates × N, ...) | 2 parallel (Read.AI REST + Linear GraphQL batch) |
-| LLM rounds | 8+ (call MCP, process, call MCP, process, ...) | 3 (collect → drafts → publish) |
-| LLM computations | deadline, issues grouping, health, project URLs, ... | 0 (all pre-computed by scripts) |
-| Startup (dev) | instant (MCP) | ~2s (npx tsx) |
-| Startup (prod) | instant (MCP) | ~0s (node dist/*.js) |
+| Data sources | Linear MCP + Read.AI MCP | Read AI MCP + Linear script (GraphQL batch) |
+| API calls | 8+ MCP calls (getTeams, getProjects × N, getUpdates × N, ...) | 1 MCP call (transcript) + 1 GraphQL batch |
+| LLM rounds | 8+ (call MCP, process, call MCP, process, ...) | 3 (transcript → collect → drafts → publish) |
+| LLM computations | deadline, issues grouping, health, project URLs, ... | 0 (all pre-computed by script) |
 | Timeout/retry | none | AbortController 30s + 3 retries |
-| MCP dependency | Linear MCP + Read.AI MCP required | None |
 
 ### Transcript Matching Strategy
 
@@ -199,14 +201,18 @@ LLM сопоставляет transcript с проектами:
 ### Scalable Modes
 
 Структура SKILL.md допускает новые режимы:
-- **Создать задачи по action items** (из meeting.action_items → Linear issues)
+- **Создать задачи по action items** (из meeting action_items → Linear issues)
 - **Batch update по нескольким командам** (collect для нескольких teams)
 - **Historical comparison** (сравнение health trends за несколько встреч)
 
 ## Prerequisites
 
-Переменные окружения:
-1. **`LINEAR_API_KEY`** — токен Linear API (обязательно)
-2. **`READ_AI_TOKEN`** — токен Read.AI API (опционально, fallback на manual transcript)
+1. **`LINEAR_API_KEY`** — токен Linear API (обязательно). Получи здесь: https://linear.app/settings/api
+2. **Read AI MCP сервер** — настроить MCP-сервер для Read.AI (OAuth-авторизация)
 
-Без MCP — только TypeScript-скрипты + GraphQL / REST API.
+```bash
+# ~/.zshrc
+export LINEAR_API_KEY="lin_api_..."
+```
+
+Read AI MCP авторизуется через настройки MCP-сервера (OAuth flow).

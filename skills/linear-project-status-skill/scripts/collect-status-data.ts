@@ -1,272 +1,18 @@
 #!/usr/bin/env tsx
 /**
- * Collect status data from Read.AI and Linear APIs
+ * Collect status data from Linear API
  * Returns pre-structured JSON for LLM to generate draft updates
+ *
+ * Transcript is obtained separately via Read AI MCP and passed via --transcript-file
  */
 
 import { GraphQLClient, gql } from 'graphql-request';
 import * as fs from 'fs';
 import * as path from 'path';
-import { homedir } from 'os';
-import { exec } from 'child_process';
 import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-
-// Read.AI OAuth types
-interface ReadAICredentials {
-  client_id: string;
-  client_secret: string;
-  access_token: string;
-  refresh_token: string;
-  expires_at: number;
-  token_type: string;
-}
-
-const READAI_CONFIG_DIR = path.join(homedir(), '.read-ai');
-const READAI_CREDENTIALS_FILE = path.join(READAI_CONFIG_DIR, 'credentials.json');
-
-// Read.AI OAuth functions
-async function registerOAuthClient(): Promise<{ client_id: string; client_secret: string }> {
-  console.log('📝 Registering OAuth client with Read.AI...');
-
-  const response = await fetch('https://api.read.ai/oauth/register', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      client_name: 'Linear Project Status Skill',
-      redirect_uris: ['https://api.read.ai/oauth/ui'],
-      grant_types: ['authorization_code', 'refresh_token'],
-      response_types: ['code'],
-      scope: 'openid email offline_access profile meeting:read mcp:execute',
-      token_endpoint_auth_method: 'client_secret_basic'
-    })
-  });
-
-  if (!response.ok) {
-    const error = await response.text();
-    throw new Error(`Failed to register OAuth client: ${error}`);
-  }
-
-  const data = await response.json();
-  console.log(`✅ Registered client: ${data.client_id}`);
-  return data;
-}
-
-function openBrowserForAuth(clientId: string, clientSecret: string): void {
-  const authUrl = `https://api.read.ai/oauth/authorize?client_id=${clientId}&client_secret=${clientSecret}&response_type=code&redirect_uri=https://api.read.ai/oauth/ui`;
-
-  console.log('🌐 Opening browser for authorization...');
-  console.log(`   If browser doesn't open, visit: ${authUrl}`);
-
-  const platform = process.platform;
-  let cmd: string;
-
-  if (platform === 'darwin') {
-    cmd = `open "${authUrl}"`;
-  } else if (platform === 'win32') {
-    cmd = `start "${authUrl}"`;
-  } else {
-    cmd = `xdg-open "${authUrl}"`;
-  }
-
-  try {
-    exec(cmd, (error) => {
-      if (error) {
-        console.error('   Failed to open browser automatically');
-      }
-    });
-  } catch (e) {
-    console.error('   Failed to open browser automatically');
-  }
-}
-
-async function waitForAuthCode(clientId: string, clientSecret: string): Promise<{ access_token: string; refresh_token: string; expires_in: number; token_type: string }> {
-  // If stdin isn't a TTY (e.g. running from LLM), don't hang — return null
-  if (!process.stdin.isTTY) {
-    throw new Error('Non-interactive environment: cannot run OAuth flow automatically. Use READ_AI_TOKEN env var or provide transcript via --transcript-file.');
-  }
-
-  const AUTH_TIMEOUT_MS = 5 * 60 * 1000; // 5 min timeout
-
-  console.log('\n⏳ Waiting for authorization...');
-  console.log('   After authorizing in the browser, copy the authorization code from the redirect URL');
-  console.log('   It will look like: https://api.read.ai/oauth/ui?code=YOUR_CODE_HERE\n');
-
-  const readline = (await import('readline')).default;
-  const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stdout
-  });
-
-  const authCode = await new Promise<string>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      rl.close();
-      reject(new Error('Interactive authorization timed out after 5 minutes'));
-    }, AUTH_TIMEOUT_MS);
-
-    rl.question('Authorization code: ', (answer) => {
-      clearTimeout(timer);
-      rl.close();
-      resolve(answer.trim());
-    });
-  });
-
-  if (!authCode) {
-    throw new Error('No authorization code provided');
-  }
-
-  console.log('\n🔄 Exchanging code for access token...');
-
-  const authHeader = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
-
-  const tokenResponse = await fetch('https://authn.read.ai/oauth2/token', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-      'Authorization': `Basic ${authHeader}`
-    },
-    body: `grant_type=authorization_code&code=${authCode}&redirect_uri=https://api.read.ai/oauth/ui`
-  });
-
-  if (!tokenResponse.ok) {
-    const error = await tokenResponse.text();
-    throw new Error(`Failed to exchange code: ${error}`);
-  }
-
-  return await tokenResponse.json();
-}
-
-async function saveCredentialsToDisk(
-  clientId: string,
-  clientSecret: string,
-  tokens: { access_token: string; refresh_token: string; expires_in: number; token_type: string }
-): Promise<void> {
-  if (!fs.existsSync(READAI_CONFIG_DIR)) {
-    fs.mkdirSync(READAI_CONFIG_DIR, { recursive: true });
-  }
-
-  const credentials: ReadAICredentials = {
-    client_id: clientId,
-    client_secret: clientSecret,
-    access_token: tokens.access_token,
-    refresh_token: tokens.refresh_token,
-    expires_at: Date.now() + (tokens.expires_in * 1000),
-    token_type: tokens.token_type
-  };
-
-  fs.writeFileSync(READAI_CREDENTIALS_FILE, JSON.stringify(credentials, null, 2));
-  console.log('✅ Credentials saved to ~/.read-ai/credentials.json\n');
-}
-
-async function refreshAccessToken(credentials: ReadAICredentials): Promise<ReadAICredentials> {
-  console.log('🔄 Refreshing Read.AI access token...');
-
-  const authHeader = Buffer.from(`${credentials.client_id}:${credentials.client_secret}`).toString('base64');
-
-  try {
-    const response = await fetch('https://authn.read.ai/oauth2/token', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'Authorization': `Basic ${authHeader}`
-      },
-      body: `grant_type=refresh_token&refresh_token=${credentials.refresh_token}`
-    });
-
-    if (!response.ok) {
-      throw new Error('Refresh failed');
-    }
-
-    const tokens = await response.json();
-
-    return {
-      ...credentials,
-      access_token: tokens.access_token,
-      refresh_token: tokens.refresh_token,
-      expires_at: Date.now() + (tokens.expires_in * 1000)
-    };
-  } catch (error) {
-    console.error('⚠️  Token refresh failed, reauthorizing...');
-    console.log('   This is normal for Read.AI - tokens expire quickly\n');
-
-    openBrowserForAuth(credentials.client_id, credentials.client_secret);
-    const tokens = await waitForAuthCode(credentials.client_id, credentials.client_secret);
-    await saveCredentialsToDisk(credentials.client_id, credentials.client_secret, tokens);
-
-    return {
-      ...credentials,
-      access_token: tokens.access_token,
-      refresh_token: tokens.refresh_token,
-      expires_at: Date.now() + (tokens.expires_in * 1000)
-    };
-  }
-}
-
-async function getAccessToken(): Promise<string | null> {
-  try {
-    if (!fs.existsSync(READAI_CREDENTIALS_FILE)) {
-      console.error('⚠️  No Read.AI credentials found. Starting OAuth setup...\n');
-
-      const client = await registerOAuthClient();
-      openBrowserForAuth(client.client_id, client.client_secret);
-      const tokens = await waitForAuthCode(client.client_id, client.client_secret);
-      await saveCredentialsToDisk(client.client_id, client.client_secret, tokens);
-
-      return tokens.access_token;
-    }
-
-    const credentials: ReadAICredentials = JSON.parse(fs.readFileSync(READAI_CREDENTIALS_FILE, 'utf-8'));
-
-    const now = Date.now();
-    const bufferMs = 5 * 60 * 1000; // 5 minute buffer
-
-    if (now + bufferMs >= credentials.expires_at) {
-      const refreshed = await refreshAccessToken(credentials);
-      fs.writeFileSync(READAI_CREDENTIALS_FILE, JSON.stringify(refreshed, null, 2));
-      return refreshed.access_token;
-    }
-
-    return credentials.access_token;
-  } catch (error: any) {
-    console.error('⚠️  Failed to get Read.AI access token:', error.message);
-    return null;
-  }
-}
-
-// Read.AI API
-async function fetchReadAIData(meetingId: string) {
-  const token = await getAccessToken();
-  if (!token) {
-    return null;
-  }
-
-  try {
-    const response = await fetch(`https://api.read.ai/api/meetings/${meetingId}`, {
-      headers: {
-        'Authorization': `Bearer ${token}`,
-        'Content-Type': 'application/json'
-      }
-    });
-
-    if (!response.ok) {
-      console.error('⚠️  Read.AI API error:', response.status, response.statusText);
-      return null;
-    }
-
-    const data = await response.json();
-    return {
-      transcript: data.transcript || null,
-      summary: data.summary || null,
-      topics: data.topics || [],
-      action_items: data.action_items || []
-    };
-  } catch (error) {
-    console.error('⚠️  Read.AI API request failed:', error);
-    return null;
-  }
-}
 
 // Linear API
 async function fetchLinearData(teamSlug: string) {
@@ -459,14 +205,11 @@ async function fetchLinearData(teamSlug: string) {
 // CLI args parsing
 function parseArgs() {
   const args = process.argv.slice(2);
-  let meetingId: string | null = null;
   let teamSlug: string | null = null;
   let transcriptFile: string | null = null;
 
   for (let i = 0; i < args.length; i++) {
-    if ((args[i] === '--meeting-id' || args[i] === '--meeting') && i + 1 < args.length) {
-      meetingId = args[++i];
-    } else if ((args[i] === '--team' || args[i] === '--team-slug') && i + 1 < args.length) {
+    if ((args[i] === '--team' || args[i] === '--team-slug') && i + 1 < args.length) {
       teamSlug = args[++i];
     } else if (args[i] === '--transcript-file' && i + 1 < args.length) {
       transcriptFile = args[++i];
@@ -481,7 +224,7 @@ function parseArgs() {
     process.exit(1);
   }
 
-  return { meetingId, teamSlug, transcriptFile };
+  return { teamSlug, transcriptFile };
 }
 
 // Russian date formatting
@@ -599,7 +342,7 @@ function processUpdateHistory(updates: any[], today: Date) {
 
 // Main
 async function main() {
-  const { meetingId, teamSlug, transcriptFile } = parseArgs();
+  const { teamSlug, transcriptFile } = parseArgs();
   const today = new Date();
 
   // 1. Fetch Linear data
@@ -625,28 +368,15 @@ async function main() {
     process.exit(1);
   }
 
-  // 2. Fetch meeting data (Read.AI or manual)
+  // 2. Load transcript from file (obtained via Read AI MCP by LLM)
   let meetingData = {
-    source: 'none' as 'readai' | 'manual' | 'none',
+    source: 'mcp' as 'mcp' | 'none',
     transcript: null as string | null,
-    summary: null as string | null,
-    topics: [] as string[],
-    action_items: [] as string[]
   };
-
-  if (meetingId) {
-    const readAiData = await fetchReadAIData(meetingId);
-    if (readAiData) {
-      meetingData = {
-        source: 'readai',
-        ...readAiData
-      };
-    }
-  }
 
   if (transcriptFile && fs.existsSync(transcriptFile)) {
     meetingData.transcript = fs.readFileSync(transcriptFile, 'utf-8');
-    meetingData.source = meetingData.source === 'none' ? 'manual' : meetingData.source;
+    meetingData.source = 'mcp';
   }
 
   // 3. Process projects with name mapping

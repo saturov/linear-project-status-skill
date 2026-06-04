@@ -3,7 +3,7 @@
 # Resolves symlinks, finds repo root, delegates to npm scripts
 #
 # Usage:
-#   bash run.sh collect --meeting-id "MEETING_ID" --team "TeamName"
+#   bash run.sh collect --team "TeamName" [--transcript-file "/path/to/transcript.txt"]
 #   bash run.sh publish --updates '[{"projectId":"...","health":"onTrack","body":"..."}]'
 
 set -euo pipefail

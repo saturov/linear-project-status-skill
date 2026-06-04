@@ -10,9 +10,9 @@ description: Use when updating Linear project statuses after a dev sync meeting.
 
 ## Overview
 
-Читает транскрипт девсинка через Read.AI API, собирает данные по всем активным проектам команды в Linear через TypeScript-скрипт, составляет апдейты и публикует после явного подтверждения пользователя.
+Читает транскрипт девсинка через Read AI MCP, собирает данные по всем активным проектам команды в Linear через TypeScript-скрипт, составляет апдейты и публикует после явного подтверждения пользователя.
 
-Два скрипта возвращают **pre-structured JSON**: скрипт уже подготовил дедлайны, задачи, историю апдейтов, транскрипт встречи. LLM делает **только creative**: сопоставление транскрипта с проектами + проза (3 блока на проект).
+Скрипт возвращает **pre-structured JSON**: скрипт уже подготовил дедлайны, задачи, историю апдейтов. LLM получает transcript через Read AI MCP, делает **только creative**: сопоставление транскрипта с проектами + проза (3 блока на проект).
 
 Две фазы:
 1. **Чтение:** `collect-status-data.ts` → JSON → LLM пишет черновики → показать пользователю
@@ -36,40 +36,44 @@ description: Use when updating Linear project statuses after a dev sync meeting.
 
 Если что-то не предоставлено — спроси до начала работы.
 
-### Шаг 1: Запусти скрипт для сбора данных
+### Шаг 1: Получи transcript через Read AI MCP
 
-Запусти скрипт, который соберёт все данные из Read.AI и Linear за один batch-запрос и вернёт pre-structured JSON:
+Используй Read AI MCP для получения транскрипта встречи:
+
+1. Вызови MCP-тул `get_meeting_by_id` или `get_meeting_transcript` с ID встречи
+2. Сохрани полученный transcript в `/tmp/transcript.txt`
+3. Передай файл скрипту через `--transcript-file /tmp/transcript.txt`
+
+**Обработка ошибок:**
+- Если MCP-тул недоступен или вернул ошибку → попроси пользователя вставить текст транскрипта вручную в чат, сохрани в `/tmp/transcript.txt`
+- Если пользователь не может предоставить transcript → пропусти блок "Девсинк" для всех проектов
+
+### Шаг 2: Запусти скрипт для сбора данных из Linear
+
+Запусти скрипт, который соберёт все данные из Linear и вернёт pre-structured JSON:
 
 ```bash
-bash skills/linear-project-status-skill/run.sh collect --meeting <MEETING_ID> --team <TEAM_NAME>
+bash skills/linear-project-status-skill/run.sh collect --team <TEAM_NAME> --transcript-file /tmp/transcript.txt
 ```
 
-**MEETING_ID** — извлеки из URL: `https://app.read.ai/analytics/meetings/<MEETING_ID>`
-
 Скрипт:
-- Делает параллельные запросы к Read.AI REST API и Linear GraphQL API
 - Находит команду по имени или key
 - Получает `urlKey` организации
 - Находит все проекты команды со `state = "started"`
 - Для каждого проекта собирает: обновы (5 последних), задачи (активные), milestones (1 ближайший)
-- Получает транскрипт встречи из Read.AI (если `READ_AI_TOKEN` установлен)
 - Вычисляет: deadline text, issues by state, previous health, update history
+- Загружает transcript из файла (полученного через MCP на шаге 1)
 - Выводит готовый JSON в stdout
-
-**Fallback для транскрипта:**
-- Если `READ_AI_TOKEN` не установлен или Read.AI API вернул ошибку → скрипт принимает transcript через `--transcript-file <PATH>`
-- В этом случае LLM должен попросить пользователя вставить текст транскрипта в чат, сохранить его в `/tmp/transcript.txt`, и перезапустить скрипт с `--transcript-file /tmp/transcript.txt`
 
 **Обработка ошибок:**
 - Если `LINEAR_API_KEY` не установлен → JSON на stderr с `"error": "LINEAR_API_KEY_NOT_SET"`. Скажи: "Переменная окружения LINEAR_API_KEY не установлена."
-- Если `READ_AI_TOKEN` не установлен → LLM предлагает fallback (пользователь вставляет транскрипт вручную)
 - Если команда не найдена → JSON на stderr с `"error": "TEAM_NOT_FOUND"`. Скажи: "Команда 'X' не найдена. Уточни название."
 - Если нет активных проектов → JSON на stderr с `"error": "NO_ACTIVE_PROJECTS"`. Скажи: "У команды X нет активных проектов."
-- Если API недоступен → JSON на stderr с `"error": "LINEAR_API_ERROR"` или `"READAI_API_ERROR"`. Сообщи об ошибке.
+- Если API недоступен → JSON на stderr с `"error": "LINEAR_API_ERROR"`. Сообщи об ошибке.
 
 **Результат:** Pre-structured JSON с готовыми данными. Схема — в `references/contracts.md`.
 
-### Шаг 2: Сопоставь транскрипт и напиши черновики
+### Шаг 3: Сопоставь транскрипт и напиши черновики
 
 JSON уже содержит всё, что нужно для черновиков. Твоя задача — **сопоставление + проза**.
 
@@ -79,11 +83,8 @@ JSON уже содержит всё, что нужно для черновико
   "organization": { "urlKey": "acme" },
   "team": { "name": "Agent" },
   "meeting": {
-    "source": "readai",  // или "manual" или "none"
-    "transcript": "...",  // полный текст встречи
-    "summary": "...",     // резюме от Read.AI
-    "topics": ["...", "..."],
-    "action_items": ["...", "..."]
+    "source": "mcp",  // или "none"
+    "transcript": "...",  // полный текст встречи (из Read AI MCP)
   },
   "generatedAt": "15 июня 2026",
   "projects": [
@@ -170,7 +171,7 @@ In Progress: X, Todo: Y, Done: Z.
 - Не пересказывай весь transcript — только суть по проекту
 - Блок "Девсинк" — связный текст, не список bullet points
 
-### Шаг 3: Покажи черновики в чате
+### Шаг 4: Покажи черновики в чате
 
 Формат — см. `references/contracts.md` (секция Draft Output Format).
 
@@ -182,7 +183,7 @@ In Progress: X, Todo: Y, Done: Z.
 
 **Не публикуй ничего в Linear до подтверждения.**
 
-### Шаг 4: Обработай ответ пользователя
+### Шаг 5: Обработай ответ пользователя
 
 | Ответ | Действие |
 |---|---|
@@ -194,7 +195,7 @@ In Progress: X, Todo: Y, Done: Z.
 
 После любого исправления показывай обновлённый черновик и снова жди подтверждения.
 
-### Шаг 5: Опубликуй апдейты
+### Шаг 6: Опубликуй апдейты
 
 Для каждого подтверждённого апдейта запусти скрипт публикации:
 
@@ -220,8 +221,7 @@ bash skills/linear-project-status-skill/run.sh publish --updates '[{"projectId":
 | Ситуация | Действие |
 |---|---|
 | `LINEAR_API_KEY` не установлен | "Переменная LINEAR_API_KEY не установлена. Добавь `export LINEAR_API_KEY=lin_api_...` в ~/.zshrc" |
-| `READ_AI_TOKEN` не установлен | Предложи fallback: пользователь вставляет транскрипт вручную в чат → LLM сохраняет в `/tmp/transcript.txt` → перезапуск с `--transcript-file` |
-| Read.AI API недоступен | "Read.AI API недоступен. Вставьте текст транскрипта вручную." |
+| Read AI MCP недоступен | Попроси пользователя вставить текст транскрипта вручную в чат → сохрани в `/tmp/transcript.txt` → перезапуск с `--transcript-file` |
 | Команда не найдена | "Команда 'X' не найдена. Уточни название или key." |
 | Нет проектов In Progress | "У команды X нет активных проектов в статусе In Progress." |
 | `createProjectUpdate` вернул ошибку | "Ошибка публикации проекта X: [error]. Попробуй повторить позже." |
@@ -236,7 +236,8 @@ bash skills/linear-project-status-skill/run.sh publish --updates '[{"projectId":
 ## Не делай
 
 - Не публикуй апдейты без явного подтверждения пользователя
-- Не вызывай MCP-тулы напрямую (используй только скрипты через `run.sh`)
+- Не вызывай Read.AI REST API напрямую (используй только Read AI MCP-тулы)
+- Не вызывай Linear MCP-тулы напрямую (используй только скрипты через `run.sh`)
 - Не создавай задачи, не редактируй issues, не меняй статусы задач
 - Не создавай файлов с результатами
 - Не выдумывай факты, которых нет ни в транскрипте, ни в Linear
