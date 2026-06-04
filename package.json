@@ -5,12 +5,13 @@
   "type": "module",
   "main": ".opencode/plugins/linear-project-status-skill.js",
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && npm run copy-config",
     "collect": "node dist/skills/linear-project-status-skill/scripts/collect-status-data.js",
     "collect:dev": "tsx skills/linear-project-status-skill/scripts/collect-status-data.ts",
     "publish": "node dist/skills/linear-project-status-skill/scripts/publish-updates.js",
     "publish:dev": "tsx skills/linear-project-status-skill/scripts/publish-updates.ts",
-    "prepare": "npm run build && mkdir -p dist/skills/linear-project-status-skill/config && cp skills/linear-project-status-skill/config/name-mapping.json dist/skills/linear-project-status-skill/config/"
+    "prepare": "npm run build && npm run copy-config",
+    "copy-config": "mkdir -p dist/skills/linear-project-status-skill/config && cp skills/linear-project-status-skill/config/name-mapping.json dist/skills/linear-project-status-skill/config/"
   },
   "dependencies": {
     "graphql": "^16.14.1",

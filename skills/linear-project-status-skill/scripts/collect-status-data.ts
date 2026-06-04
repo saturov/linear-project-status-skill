@@ -495,13 +495,33 @@ function formatRuDate(date: Date): string {
 }
 
 function loadNameMapping(): Record<string, string> {
-  const configPath = path.join(__dirname, '../config/name-mapping.json');
-  try {
-    if (fs.existsSync(configPath)) {
-      return JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+  // Try multiple paths: compiled dist/ first, then source dir
+  const candidates = [
+    path.join(__dirname, '../config/name-mapping.json'),                    // dist/skills/.../config/
+    path.join(__dirname, '../../config/name-mapping.json'),                 // dist/skills/.../config/ (alt)
+    path.join(__dirname, '../../../skills/linear-project-status-skill/config/name-mapping.json'), // from dist to source
+    // Walk up to find repo root by looking for package.json
+    (() => {
+      let dir = __dirname;
+      for (let i = 0; i < 10; i++) {
+        dir = path.dirname(dir);
+        if (fs.existsSync(path.join(dir, 'package.json'))) {
+          const p = path.join(dir, 'skills/linear-project-status-skill/config/name-mapping.json');
+          if (fs.existsSync(p)) return p;
+        }
+      }
+      return null;
+    })(),
+  ].filter(Boolean) as string[];
+
+  for (const configPath of candidates) {
+    try {
+      if (fs.existsSync(configPath)) {
+        return JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+      }
+    } catch {
+      // try next
     }
-  } catch {
-    // ignore
   }
   return {};
 }
