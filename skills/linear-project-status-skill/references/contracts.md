@@ -6,17 +6,72 @@
 
 | Поле | Обязательно | Пример |
 |---|---|---|
-| Read.AI URL | Да | `https://app.read.ai/analytics/meetings/01JVXYZ...` |
-| Название команды | Да | "Agent", "Backend", "Mobile" |
+| Meetling ID (из Read.AI URL) | Да | `01JVXYZ...` |
+| Team slug (имя или key команды) | Да | `agent`, `backend` |
+| TRANSCRIPT_FILE (опционально) | Нет | `/tmp/transcript.txt` |
 
-Meeting ID извлекается из URL: последний path-сегмент.
+Meeting ID извлекается из URL: `https://app.read.ai/analytics/meetings/<MEETING_ID>`
 
-### Draft Output Format (Шаг 6)
+### Data Source
+
+Единственный источник данных — скрипт `scripts/collect-status-data.ts`. Он делает параллельные запросы к Read.AI REST API и Linear GraphQL API, выводит **pre-structured JSON** в stdout. Никаких MCP-тулов скилл не использует.
+
+### Collect Output Schema (JSON from collect script)
+
+```typescript
+interface CollectOutput {
+  organization: { urlKey: string };
+  team: { name: string };
+  meeting: {
+    source: "readai" | "manual" | "none";
+    transcript: string | null;
+    summary: string | null;
+    topics: string[];
+    action_items: string[];
+  };
+  generatedAt: string; // "DD MMMM YYYY" на русском
+  projects: ProjectDraftData[];
+}
+
+interface ProjectDraftData {
+  globalIndex: number;
+  projectId: string;
+  projectName: string;
+  projectUrl: string;
+  leadName: string | null;        // "ds" (исходное displayName)
+  leadFullName: string | null;    // "Данил Сараев" (после resolve)
+  leadSurname: string | null;     // "САРАЕВ" (заглавными)
+  deadlineText: string | null;    // "просрочен на 3 дня (дедлайн 25 мая)"
+  deadlineStatus: "overdue" | "upcoming" | "on-time" | null;
+  daysRemaining: number | null;
+  issuesByState: Record<string, number>;
+  totalActiveIssues: number;
+  previousHealth: "onTrack" | "atRisk" | "offTrack" | null;
+  updateHistory: Array<{
+    body: string;
+    health: string;
+    createdAt: string;
+    daysAgo: number;
+  }>;
+}
+```
+
+### Publish Output Schema (JSON from publish script)
+
+```typescript
+type PublishResult = Array<{
+  projectId: string;
+  success: boolean;
+  error?: string;
+}>;
+```
+
+### Draft Output Format (показывается пользователю после LLM-обработки)
 
 ```
 ## Предлагаемые апдейты — DD MMMM YYYY
 
-### 1. 🟡 Название проекта (atRisk)
+### 1. **САРАЕВ. [Название проекта](https://linear.app/ORG/project/KEY)** 🟡 (atRisk)
 
 **Девсинк:**
 Проект в работе, но есть риски. На прошлой неделе выполнено <X>,
@@ -25,31 +80,30 @@ Meeting ID извлекается из URL: последний path-сегмен
 
 **Задачи и статусы:**
 In Progress: 3, Todo: 5, Done: 2.
-Последний апдейт N дней назад: <тренд из истории апдейтов>.
+Последний апдейт 5 дней назад: <тренд>.
 
 Сроки: Дедлайн 10 июня, осталось 14 дней.
 
-### 2. 🔴 Другой проект (offTrack) — *не обсуждался на встрече*
+### 2. **ПЕТРОВ. [Другой проект](https://linear.app/ORG/project/KEY)** 🔴 (offTrack) — *не обсуждался на встрече*
 
 **Девсинк:**
 Проект не обсуждался на встрече.
 
 **Задачи и статусы:**
 In Progress: 1, Blocked: 2.
-Последний апдейт N дней назад: <тренд из истории апдейтов>.
+Последний апдейт 10 дней назад: <тренд>.
 
 Сроки: Дедлайн 1 июня просрочен на 1 день.
 
-### 3. 🟢 Третий проект (onTrack)
+### 3. **ИВАНОВ. [Третий проект](https://linear.app/ORG/project/KEY)** 🟢 (onTrack)
 
 **Девсинк:**
 Проект в целом реализован по основной логике. Проверены <функции>.
-Логика работает на <окружение>, но полноценная проверка пока ограничена
-<блокер>. Сейчас нужно <следующие шаги>. Ожидается, что <ETA>.
+Логика работает на <окружение>. Сейчас нужно <следующие шаги>.
 
 **Задачи и статусы:**
 In Progress: 2, Todo: 1.
-Последний апдейт N дней назад: <тренд из истории апдейтов>.
+Последний апдейт 3 дня назад: <тренд>.
 
 Сроки: Срок не установлен, установите срок.
 
@@ -57,6 +111,14 @@ In Progress: 2, Todo: 1.
 Опубликовать все? Или укажи номера (например: "1, 3"),
 "исправь 2: <текст>", или "не публикуй 4".
 ```
+
+**Формат заголовка проекта:**
+- `N` = `globalIndex` (сквозная нумерация из JSON)
+- `ФМИЛИЯ` = `leadSurname` (заглавными, например "САРАЕВ")
+- `[Название](URL)` = кликабельная ссылка на проект (`projectUrl`)
+- `[Эмодзи]` = 🔴 offTrack / 🟡 atRisk / 🟢 onTrack / ⚫ не определён
+- `(health)` = onTrack/atRisk/offTrack
+- `— *не обсуждался на встрече*` = если проект не упоминался в transcript
 
 **Иконки health:**
 
@@ -67,7 +129,7 @@ In Progress: 2, Todo: 1.
 | `onTrack` | 🟢 |
 | не определён | ⚫ |
 
-### Confirmation Output Format (Шаг 8)
+### Confirmation Output Format (после публикации)
 
 ```
 Опубликовано N апдейтов:
@@ -75,7 +137,7 @@ In Progress: 2, Todo: 1.
 - ✅ Название проекта 2 → https://linear.app/ORG/project/KEY
 ```
 
-### Health Status Mapping
+### Health Status Mapping (LLM определяет на основе transcript + deadline)
 
 | Критерий | health |
 |---|---|
@@ -87,35 +149,52 @@ In Progress: 2, Todo: 1.
 
 | Ситуация | Формулировка |
 |---|---|
-| Просрочен на N дней | "Дедлайн <дата> просрочен на N дней" |
-| Осталось N дней | "Дедлайн <дата>, осталось N дней" |
-| Дедлайн сегодня | "Дедлайн сегодня" |
-| Без дедлайна | "Срок не установлен, установите срок" |
+| Просрочен на N дней | "Сроки: Дедлайн <дата> просрочен на N дней" |
+| Осталось N дней | "Сроки: Дедлайн <дата>, осталось N дней" |
+| Дедлайн сегодня | "Сроки: Дедлайн сегодня" |
+| Без дедлайна | "Сроки: Срок не установлен, установите срок" |
 
 ### Ссылки на Linear
 
 Формат проекта: `https://linear.app/ORG/project/KEY`
 
-Где `ORG` — из `linear_linear_getOrganization`.
+### Error Schema (JSON из stderr при exit code != 0)
 
-### MCP Tools
+```typescript
+interface ScriptError {
+  error: "LINEAR_API_KEY_NOT_SET" | "INVALID_ARGS" | "LINEAR_API_ERROR" | "READAI_API_ERROR" | "NO_ACTIVE_PROJECTS" | "UNEXPECTED_ERROR";
+  message: string;
+}
+```
 
-**Read-only (Фаза 1):**
+### LLM's job
 
-| Tool | MCP | Purpose |
-|---|---|---|
-| `get_meeting_by_id` (или аналог) | Read.AI | Транскрипт + summary встречи |
-| `linear_linear_getTeams` | Linear | Найти команду |
-| `linear_linear_getOrganization` | Linear | Org slug для URL |
-| `linear_linear_getViewer` | Linear | Текущий пользователь |
-| `linear_linear_getProjects` | Linear | In Progress проекты |
-| `linear_linear_getProjectUpdates` | Linear | История апдейтов + стиль |
-| `linear_linear_getProjectIssues` | Linear | Задачи по статусам |
-| `linear_linear_getMilestones` | Linear | Дедлайны |
-| `linear_linear_getComments` | Linear | Комментарии к задачам (опционально) |
+Скрипт **уже** предоставил:
+- `meeting.transcript` — полный текст встречи для сопоставления
+- `meeting.summary`, `meeting.topics`, `meeting.action_items` — ключевые моменты
+- `deadlineText` — готовый текст дедлайна ("просрочен на 3 дня (дедлайн 25 мая)")
+- `issuesByState` — группировка задач по статусам
+- `previousHealth` — health из последнего апдейта (для тренда)
+- `updateHistory` — 5 последних апдейтов (для стиля и тренда)
+- `projectUrl` — ссылка на проект
 
-**Write (только после confirm — Фаза 2):**
+LLM **только**:
+1. **Сопоставляет** transcript с проектами (ищет упоминания по названию и смежным темам)
+2. **Определяет health** на основе: deadline status + transcript signals + previous health
+3. **Пишет прозу** (3 блока на проект: Девсинк / Задачи и статусы / Сроки) используя готовые поля
+4. **Показывает черновики** пользователю, получает подтверждение
+5. **Публикует** через `scripts/publish-updates.ts`
 
-| Tool | MCP | Purpose |
-|---|---|---|
-| `linear_linear_createProjectUpdate` | Linear | Опубликовать апдейт статуса |
+**Что использовать из JSON напрямую:**
+- `deadlineText` → блок "Сроки:" (или "Срок не установлен" если null)
+- `issuesByState` → блок "Задачи и статусы" (формат: "In Progress: 3, Todo: 5")
+- `previousHealth` → для упоминания тренда ("health улучшился с atRisk до onTrack")
+- `updateHistory[0].daysAgo` → "Последний апдейт N дней назад"
+- `projectUrl` → для ссылки в заголовке: `[Название проекта](URL)`
+
+**Что писать от себя (проза):**
+- Из `meeting.transcript` — извлечь конкретные факты, решения, блокеры по проекту
+- Из `meeting.summary`, `meeting.action_items` — ключевые достижения и следующие шаги
+- Определить финальный `health` на основе transcript + deadline + history
+- Блок "Девсинк" — связный нарратив 2-4 предложения (не список)
+- Если проект не упоминался в transcript → "Проект не обсуждался на встрече."

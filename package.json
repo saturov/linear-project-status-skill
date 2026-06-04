@@ -1,7 +1,24 @@
 {
   "name": "linear-project-status-skill",
-  "version": "1.0.0",
-  "description": "OpenCode skill — Linear project status updater from dev sync meetings",
+  "version": "2.0.0",
+  "description": "OpenCode skill — Linear project status updater from dev sync meetings (script-driven, no MCP)",
   "type": "module",
-  "main": ".opencode/plugins/linear-project-status-skill.js"
+  "main": ".opencode/plugins/linear-project-status-skill.js",
+  "scripts": {
+    "build": "tsc",
+    "collect": "node dist/skills/linear-project-status-skill/scripts/collect-status-data.js",
+    "collect:dev": "tsx skills/linear-project-status-skill/scripts/collect-status-data.ts",
+    "publish": "node dist/skills/linear-project-status-skill/scripts/publish-updates.js",
+    "publish:dev": "tsx skills/linear-project-status-skill/scripts/publish-updates.ts",
+    "prepare": "npm run build && mkdir -p dist/skills/linear-project-status-skill/config && cp skills/linear-project-status-skill/config/name-mapping.json dist/skills/linear-project-status-skill/config/"
+  },
+  "dependencies": {
+    "graphql": "^16.14.1",
+    "graphql-request": "^7.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "^25.9.1",
+    "tsx": "^4.22.4",
+    "typescript": "^6.0.3"
+  }
 }
