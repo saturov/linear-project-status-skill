@@ -4,20 +4,22 @@
 
 ## Как это работает
 
-1. **Read AI MCP** — LLM получает transcript встречи через MCP-тулы (`get_meeting_by_id`, `get_meeting_transcript`)
+1. **Transcript источника** — три варианта получения transcript'а встречи:
+   - **Read.AI OAuth API** (рекомендуется) — скрипт получает transcript через Read.AI REST API с OAuth-авторизацией
+   - **Read.AI MCP** (в разработке) — LLM получает transcript через MCP-тулы
+   - **Manual fallback** — пользователь копирует transcript вручную и сохраняет в `/tmp/transcript.txt`
 2. **Linear GraphQL Script** — скрипт `collect-status-data.ts` собирает данные из Linear API:
    - Активные проекты команды
    - Milestones → вычисляет `deadlineText` (просрочен/осталось N дней)
    - Issues → группирует по статусам (`issuesByState`)
    - Project updates → извлекает `updateHistory` (последние 5 с `daysAgo`)
-   - Загружает transcript из файла
 3. **Pre-structured JSON** — скрипт возвращает готовые данные, LLM не тратит токены на вычисления
 4. **LLM creative work** — сопоставляет transcript с проектами, определяет `health`, пишет 3 блока прозы
 5. **Публикация** — после подтверждения пользователя `publish-updates.ts` создаёт `projectUpdateCreate` mutation
 
 ## Установка
 
-### 1. Linear API Key
+### 1. Linear API Key (обязательно)
 
 Получи ключ здесь: https://linear.app/settings/api
 
@@ -26,15 +28,23 @@
 export LINEAR_API_KEY="lin_api_..."
 ```
 
-### 2. Read AI MCP Server
+### 2. Read.AI Token (опционально, но рекомендуется)
 
-Настрой MCP-сервер для Read.AI (OAuth-авторизация через настройки MCP).
+Для автоматического получения transcript'ов:
 
-### 3. Скопируй skill
+1. Зарегистрируй OAuth-клиент (скрипт сделает это автоматически при первом запуске)
+2. Получи `access_token` через browser-based OAuth flow
+3. Добавь в `~/.zshrc`:
+```bash
+export READ_AI_TOKEN="readai_..."
+```
+
+**Без токена:** скрипт запустит интерактивный OAuth flow или предложит manual fallback.
+
+### 3. Установи skill
 
 ```bash
-cd ~/.claude/skills
-git clone <repo-url> linear-project-status-skill
+ln -s /path/to/linear-project-status-skill/skills/linear-project-status-skill ~/.claude/skills/
 ```
 
 ## Использование
@@ -43,12 +53,29 @@ git clone <repo-url> linear-project-status-skill
 Пользователь: "обнови статусы команды Agent, встреча: https://app.read.ai/analytics/meetings/01JVXYZ"
 
 LLM workflow:
-1. Read AI MCP → get_meeting_transcript(01JVXYZ) → сохраняет в /tmp/transcript.txt
-2. bash run.sh collect --team "Agent" --transcript-file /tmp/transcript.txt
-3. LLM пишет черновики (3 блока на проект: Девсинк / Задачи и статусы / Сроки)
-4. Показывает черновики пользователю
-5. Пользователь: "публикуй все" или "1, 3" или "исправь 2: ..."
-6. bash run.sh publish --updates '[{projectId, health, body}, ...]'
+1. bash run.sh collect --team "Agent" --meeting-id "01JVXYZ"
+   - Извлекает MEETING_ID из URL
+   - Пытается получить transcript через Read.AI OAuth API
+   - Если токен недоступен → просит пользователя скопировать transcript вручную
+   - Собирает данные из Linear (проекты, milestones, issues, updates)
+2. LLM пишет черновики (3 блока на проект: Девсинк / Задачи и статусы / Сроки)
+3. Показывает черновики пользователю
+4. Пользователь: "публикуй все" или "1, 3" или "исправь 2: ..."
+5. bash run.sh publish --updates '[{projectId, health, body}, ...]'
+```
+
+### Manual transcript fallback
+
+Если Read.AI API недоступен:
+
+```
+Пользователь: "обнови статусы команды Agent, встреча: https://app.read.ai/analytics/meetings/01JVXYZ"
+
+LLM:
+1. Просит пользователя открыть ссылку и скопировать transcript
+2. Сохраняет transcript в /tmp/transcript.txt
+3. bash run.sh collect --team "Agent" --transcript-file "/tmp/transcript.txt"
+4. Продолжает workflow как обычно
 ```
 
 ### Пример вывода
