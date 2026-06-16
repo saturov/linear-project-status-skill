@@ -3,7 +3,9 @@
  * Collect status data from Linear API
  * Returns pre-structured JSON for LLM to generate draft updates
  *
- * Transcript is obtained separately via Read AI MCP and passed via --transcript-file
+ * Meeting data (transcript + summary + chapter_summaries + action_items) is
+ * obtained separately via Read AI MCP and passed via --meeting-file.
+ * Legacy --transcript-file (string-only) is also supported.
  */
 import { GraphQLClient, gql } from 'graphql-request';
 import * as fs from 'fs';
@@ -124,7 +126,13 @@ async function fetchLinearData(teamSlug) {
       issues(filter: { project: { id: { in: $projectIds } } }) {
         nodes {
           id
+          identifier
+          title
           state {
+            name
+          }
+          assignee {
+            displayName
             name
           }
           project {
@@ -193,10 +201,14 @@ async function fetchLinearData(teamSlug) {
 function parseArgs() {
     const args = process.argv.slice(2);
     let teamSlug = null;
-    let transcriptFile = null;
+    let meetingFile = null;
+    let transcriptFile = null; // legacy fallback
     for (let i = 0; i < args.length; i++) {
         if ((args[i] === '--team' || args[i] === '--team-slug') && i + 1 < args.length) {
             teamSlug = args[++i];
+        }
+        else if (args[i] === '--meeting-file' && i + 1 < args.length) {
+            meetingFile = args[++i];
         }
         else if (args[i] === '--transcript-file' && i + 1 < args.length) {
             transcriptFile = args[++i];
@@ -209,7 +221,7 @@ function parseArgs() {
         }));
         process.exit(1);
     }
-    return { teamSlug, transcriptFile };
+    return { teamSlug, meetingFile, transcriptFile };
 }
 // Russian date formatting
 const RU_MONTHS = [
@@ -321,9 +333,294 @@ function processUpdateHistory(updates, today) {
         };
     });
 }
+/**
+ * Build semantic anchors for LLM to match transcript fragments to projects.
+ * Extracts issue identifiers, participant names, and keywords from recent updates.
+ */
+function buildSemanticAnchors(issues, updateHistory, nameMapping) {
+    // 1. Issue identifiers (e.g., FZ-230, EQV-45)
+    const issueIdentifiers = [...new Set(issues
+            .filter((i) => i.identifier)
+            .map((i) => i.identifier))];
+    // 2. Participant names from issue assignees (resolved via name-mapping)
+    const participantNames = [...new Set(issues
+            .filter((i) => i.assignee)
+            .map((i) => {
+            const displayName = i.assignee.displayName || i.assignee.name;
+            if (!displayName)
+                return null;
+            return resolveDisplayName(displayName, nameMapping);
+        })
+            .filter(Boolean))];
+    // 3. Keywords from recent update history (last 3 updates)
+    //    Extract: uppercase words, hyphenated/underscored terms
+    const recentUpdates = updateHistory.slice(0, 3);
+    const keywordSet = new Set();
+    for (const update of recentUpdates) {
+        const text = update.body || '';
+        // Uppercase words and acronyms (3+ chars, e.g., LLM, YAML, Redis)
+        const upperMatches = text.match(/\b[A-ZА-ЯЁІЇЄҐ][A-ZА-ЯЁІЇЄҐ0-9\-_]{1,}\b/g) || [];
+        upperMatches.forEach(w => keywordSet.add(w));
+        // Hyphenated/underscored technical terms (e.g., golden-dataset, voice-линий)
+        const hyphenMatches = text.match(/\b[a-zA-Zа-яА-ЯёЁієїґ0-9]+\-[a-zA-Zа-яА-ЯёЁієїґ0-9]+\b/g) || [];
+        hyphenMatches.forEach(w => keywordSet.add(w));
+        const underscoreMatches = text.match(/\b[a-zA-Zа-яА-ЯёЁієїґ0-9]+_[a-zA-Zа-яА-ЯёЁієїґ0-9]+\b/g) || [];
+        underscoreMatches.forEach(w => keywordSet.add(w));
+    }
+    const recentUpdateKeywords = [...keywordSet];
+    return { issueIdentifiers, participantNames, recentUpdateKeywords };
+}
+/**
+ * Build a compact projectContext — a one-glance summary LLM uses to
+ * understand what each project is about, what tasks it has, and what
+ * was reported in the last few updates. Helps LLM match transcript
+ * fragments to the right project.
+ */
+function buildProjectContext(projectName, leadFullName, issues, updateHistory) {
+    // Active issue titles (limit to 15 to keep payload small)
+    const activeIssueTitles = issues
+        .filter((i) => i.identifier && i.title)
+        .slice(0, 15)
+        .map((i) => ({
+        identifier: i.identifier,
+        title: i.title
+    }));
+    // Recent update headlines — first ~100 chars of last 3 updates,
+    // trimmed to word boundary, with markdown stripped
+    const recentUpdateHeadlines = updateHistory.slice(0, 3).map((u) => {
+        const text = String(u.body || '')
+            .replace(/[*_`#>\[\]\(\)]/g, ' ') // strip markdown
+            .replace(/\s+/g, ' ')
+            .trim();
+        if (text.length <= 100)
+            return text;
+        const trimmed = text.slice(0, 100);
+        const lastSpace = trimmed.lastIndexOf(' ');
+        return (lastSpace > 50 ? trimmed.slice(0, lastSpace) : trimmed) + '…';
+    });
+    return {
+        name: projectName,
+        leadFullName,
+        activeIssueTitles,
+        activeIssueCount: issues.length,
+        recentUpdateHeadlines
+    };
+}
+/**
+ * Parse transcript.turns from Read AI MCP into chronologically-ordered
+ * TranscriptLine[]. Read AI returns turns in reverse chronological order
+ * (last turn first), so we reverse and assign sequential indices.
+ */
+function parseStructuredTurns(turns) {
+    if (!Array.isArray(turns) || turns.length === 0)
+        return null;
+    const lines = [];
+    // Read AI returns turns from end of meeting to start. Reverse for chronological order.
+    const reversed = [...turns].reverse();
+    for (const turn of reversed) {
+        if (!turn || typeof turn !== 'object')
+            continue;
+        const text = String(turn.text || '').trim();
+        if (!text)
+            continue;
+        const speaker = String(turn.speaker?.name || 'UNKNOWN_SPEAKER');
+        const startMs = Number(turn.start_time_ms) || 0;
+        const endMs = Number(turn.end_time_ms) || 0;
+        lines.push({
+            index: lines.length,
+            speaker,
+            text,
+            startMs,
+            endMs
+        });
+    }
+    return lines.length > 0 ? lines : null;
+}
+/**
+ * Fallback: parse a string transcript in the "Name: text\n\nName: text" format
+ * produced by Read AI when transcript is requested as a string.
+ */
+function parseStringTranscript(transcript) {
+    // Split on blank lines (turns separated by \n\n)
+    const blocks = transcript.split(/\n\s*\n/).map(b => b.trim()).filter(Boolean);
+    if (blocks.length === 0)
+        return null;
+    // First line of first block: "Name: text"
+    // Validate the first block matches the pattern
+    const headerMatch = blocks[0].match(/^([A-ZА-ЯЁ][^\n:]{0,80}):\s*(.+)$/s);
+    if (!headerMatch)
+        return null;
+    const lines = [];
+    for (const block of blocks) {
+        const m = block.match(/^([A-ZА-ЯЁ][^\n:]{0,80}):\s*(.+)$/s);
+        if (!m)
+            continue;
+        const speaker = m[1].trim();
+        const text = m[2].trim();
+        if (!text)
+            continue;
+        lines.push({
+            index: lines.length,
+            speaker,
+            text,
+            startMs: 0,
+            endMs: 0
+        });
+    }
+    return lines.length > 0 ? lines : null;
+}
+/**
+ * Load meeting data from --meeting-file (preferred) or --transcript-file (legacy).
+ * Returns parsed structure: transcript string (always), transcriptLines (when possible),
+ * plus summary/chapters/actionItems when --meeting-file is used.
+ */
+function loadMeetingData(meetingFile, transcriptFile) {
+    const empty = {
+        transcript: null,
+        transcriptLines: null,
+        summary: null,
+        chapters: null,
+        actionItems: null
+    };
+    // Legacy path: --transcript-file (string only)
+    if (!meetingFile && transcriptFile && fs.existsSync(transcriptFile)) {
+        const transcript = fs.readFileSync(transcriptFile, 'utf-8');
+        const transcriptLines = parseStringTranscript(transcript);
+        return {
+            transcript,
+            transcriptLines,
+            summary: null,
+            chapters: null,
+            actionItems: null
+        };
+    }
+    if (!meetingFile || !fs.existsSync(meetingFile)) {
+        return empty;
+    }
+    let raw;
+    try {
+        raw = JSON.parse(fs.readFileSync(meetingFile, 'utf-8'));
+    }
+    catch (error) {
+        console.error(JSON.stringify({
+            error: 'INVALID_MEETING_FILE',
+            message: `Failed to parse meeting file as JSON: ${error.message}`
+        }));
+        process.exit(1);
+    }
+    // summary
+    const summary = typeof raw.summary === 'string' && raw.summary.trim()
+        ? raw.summary.trim()
+        : null;
+    // chapters — array of { title, summary }
+    let chapters = null;
+    if (Array.isArray(raw.chapters)) {
+        const filtered = raw.chapters
+            .filter((c) => c && typeof c === 'object')
+            .map((c) => ({
+            title: String(c.title || '').trim(),
+            summary: String(c.summary || '').trim()
+        }))
+            .filter((c) => c.title || c.summary);
+        if (filtered.length > 0)
+            chapters = filtered;
+    }
+    // actionItems — array of strings
+    let actionItems = null;
+    if (Array.isArray(raw.actionItems)) {
+        const filtered = raw.actionItems
+            .filter((a) => typeof a === 'string' && a.trim())
+            .map((a) => a.trim());
+        if (filtered.length > 0)
+            actionItems = filtered;
+    }
+    // transcript — string OR { speakers, turns } object
+    let transcript = null;
+    let transcriptLines = null;
+    if (typeof raw.transcript === 'string') {
+        const stringTranscript = raw.transcript;
+        transcript = stringTranscript;
+        transcriptLines = parseStringTranscript(stringTranscript);
+    }
+    else if (raw.transcript && typeof raw.transcript === 'object') {
+        // Build a string version (legacy consumers might want it) AND parse turns
+        const turns = Array.isArray(raw.transcript.turns) ? raw.transcript.turns : [];
+        transcriptLines = parseStructuredTurns(turns);
+        // Reconstruct string form: "Name: text\n\nName: text..."
+        if (transcriptLines) {
+            transcript = transcriptLines
+                .map(l => `${l.speaker}: ${l.text}`)
+                .join('\n\n');
+        }
+        else {
+            transcript = null;
+        }
+    }
+    else if (raw.transcript === null) {
+        transcript = null;
+    }
+    return { transcript, transcriptLines, summary, chapters, actionItems };
+}
+// ----- Grouping & sorting -----
+/**
+ * Group projects by initiative and sort deterministically within each group.
+ * Returns an ordered array of groups for rendering.
+ *
+ * Rules:
+ * - A project belongs to the group of its FIRST initiative (initiatives[0])
+ * - Projects with no initiatives go to the "null" group (rendered last)
+ * - Groups are sorted alphabetically by initiative name (null group always last)
+ * - Within each group, projects are sorted by: leadSurname ASC, then originalIndex ASC
+ * - globalIndex is reassigned as a flat sequential number across all groups
+ */
+function groupAndSortProjects(projects) {
+    const groupMap = new Map();
+    for (const project of projects) {
+        const initiative = project.initiatives && project.initiatives.length > 0
+            ? project.initiatives[0]
+            : null;
+        const key = initiative ?? '__NO_INITIATIVE__';
+        if (!groupMap.has(key)) {
+            groupMap.set(key, []);
+        }
+        groupMap.get(key).push(project);
+    }
+    // Sort groups: named initiatives alphabetically, null group last
+    const sortedGroupKeys = [...groupMap.keys()].sort((a, b) => {
+        if (a === '__NO_INITIATIVE__')
+            return 1;
+        if (b === '__NO_INITIATIVE__')
+            return -1;
+        return a.localeCompare(b, 'ru');
+    });
+    // Sort projects within each group and reassign globalIndex
+    let nextGlobalIndex = 1;
+    const result = [];
+    for (const key of sortedGroupKeys) {
+        const groupProjects = groupMap.get(key);
+        // Stable sort: leadSurname ASC, then original globalIndex ASC
+        groupProjects.sort((a, b) => {
+            const surnameA = a.leadSurname || '';
+            const surnameB = b.leadSurname || '';
+            const surnameCmp = surnameA.localeCompare(surnameB, 'ru');
+            if (surnameCmp !== 0)
+                return surnameCmp;
+            return (a.globalIndex || 0) - (b.globalIndex || 0);
+        });
+        // Reassign globalIndex sequentially
+        for (const project of groupProjects) {
+            project.globalIndex = nextGlobalIndex++;
+        }
+        result.push({
+            initiative: key === '__NO_INITIATIVE__' ? null : key,
+            projects: groupProjects
+        });
+    }
+    return result;
+}
 // Main
 async function main() {
-    const { teamSlug, transcriptFile } = parseArgs();
+    const { teamSlug, meetingFile, transcriptFile } = parseArgs();
     const today = new Date();
     // 1. Fetch Linear data
     const linearData = await fetchLinearData(teamSlug);
@@ -344,15 +641,13 @@ async function main() {
         }));
         process.exit(1);
     }
-    // 2. Load transcript from file (obtained via Read AI MCP by LLM)
-    let meetingData = {
-        source: 'mcp',
-        transcript: null,
-    };
-    if (transcriptFile && fs.existsSync(transcriptFile)) {
-        meetingData.transcript = fs.readFileSync(transcriptFile, 'utf-8');
-        meetingData.source = 'mcp';
-    }
+    // 2. Load meeting data (transcript + summary + chapters + actionItems)
+    const meetingData = loadMeetingData(meetingFile, transcriptFile);
+    const hasMeetingData = meetingData.transcript !== null
+        || meetingData.transcriptLines !== null
+        || meetingData.summary !== null
+        || meetingData.chapters !== null
+        || meetingData.actionItems !== null;
     // 3. Process projects with name mapping
     const nameMapping = loadNameMapping();
     const projectDrafts = projects.map((project, index) => {
@@ -374,6 +669,10 @@ async function main() {
         }
         // Extract initiatives
         const initiatives = project.initiatives?.nodes?.map((i) => i.name) || [];
+        // Build semantic anchors for transcript-to-project matching
+        const semanticAnchors = buildSemanticAnchors(project.issues.nodes, updateHistory, nameMapping);
+        // Build compact project context (LLM-facing project summary)
+        const projectContext = buildProjectContext(project.name, leadFullName, project.issues.nodes, updateHistory);
         return {
             globalIndex: index + 1,
             projectId: project.id,
@@ -388,16 +687,29 @@ async function main() {
             ...deadline,
             ...issues,
             previousHealth,
-            updateHistory
+            updateHistory,
+            semanticAnchors,
+            projectContext
         };
     });
-    // 4. Build output
+    // 4. Group and sort projects deterministically
+    //    Grouping: by first initiative (or null for "без инициативы")
+    //    Sorting within group: by leadSurname ASC, then by globalIndex ASC (stable)
+    const grouped = groupAndSortProjects(projectDrafts);
+    // 5. Build output
     const output = {
         organization: { urlKey: orgUrlKey },
         team: { name: team.name },
-        meeting: meetingData,
+        meeting: {
+            source: hasMeetingData ? 'mcp' : 'none',
+            transcript: meetingData.transcript,
+            transcriptLines: meetingData.transcriptLines,
+            summary: meetingData.summary,
+            chapters: meetingData.chapters,
+            actionItems: meetingData.actionItems
+        },
         generatedAt: formatRuDate(today),
-        projects: projectDrafts
+        groups: grouped
     };
     console.log(JSON.stringify(output, null, 2));
 }

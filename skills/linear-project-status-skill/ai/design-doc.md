@@ -32,28 +32,34 @@ LLM **только**:
 ```
 User input (Read.AI URL + team name)
   ↓
-LLM: Read AI MCP → get_meeting_transcript(MEETING_ID)
-  → сохраняет transcript в /tmp/transcript.txt
+LLM: Read AI MCP → get_meeting_by_id(MEETING_ID, expand: ["transcript", "summary", "chapter_summaries", "action_items"])
+  → сохраняет ВСЁ в /tmp/meeting.json
   ↓
-SKILL.md → Bash: bash run.sh collect --team "Agent" --transcript-file /tmp/transcript.txt
+SKILL.md → Bash: bash run.sh collect --team "Agent" --meeting-file /tmp/meeting.json
   ↓
-collect-status-data.ts (Linear GraphQL batch + загрузка transcript из файла):
+collect-status-data.ts (Linear GraphQL batch + парсинг meeting.json):
   ├─ Linear GraphQL API: team + projects(started) + updates(5) + issues + milestones(1)
-  └─ Transcript загружается из файла (--transcript-file)
+  └─ Meeting file → loadMeetingData():
+      - transcript.turns (от Read AI) → transcriptLines (хронологический порядок, спикеры)
+      - summary / chapters / actionItems → как есть
+      - fallback: если transcript — строка, парсит её регуляркой
   ↓
 Трансформация в скрипте:
   - milestones → deadlineText ("просрочен на 3 дня (дедлайн 25 мая)")
   - issues → issuesByState ("In Progress: 3, Todo: 5")
   - updates → updateHistory (5 последних + daysAgo)
   - previousHealth из последнего update
+  - buildProjectContext → projectContext (шпаргалка: имя, лид, активные задачи, заголовки апдейтов)
+  - buildSemanticAnchors → {issueIdentifiers, participantNames, recentUpdateKeywords}
   ↓
 stdout: pre-structured JSON (см. references/contracts.md)
   ↓
-LLM получает JSON:
-  1. Сопоставляет transcript с проектами
+LLM получает JSON с transcriptLines + chapters + summary + actionItems + projectContext:
+  1. Сопоставляет chapters/transcriptLines с проектами (Шаги A-E)
   2. Определяет health (offTrack | atRisk | onTrack)
   3. Пишет 3 блока прозы на проект
-  4. Показывает черновики пользователю
+  4. Self-verification (5 проверок, включая привязку к репликам/главам)
+  5. Показывает черновики пользователю
   ↓
 Пользователь: "публикуй все" или "1, 3" или "исправь 2: ..."
   ↓
@@ -116,6 +122,7 @@ LLM выводит список опубликованных со ссылкам
 ├── processDeadline()              — milestone → deadlineText, deadlineStatus
 ├── processIssuesByState()         — issues → {"In Progress": 3, "Todo": 5}
 ├── processUpdateHistory()         — updates → updateHistory с daysAgo
+├── buildSemanticAnchors()         — issues + history → {issueIdentifiers, participantNames, recentUpdateKeywords}
 └── main()                         — оркестрация + вывод JSON в stdout
 ```
 
@@ -176,14 +183,60 @@ LLM читает `error` (для ветвления) + `message` (для пол�
 | LLM computations | deadline, issues grouping, health, project URLs, ... | 0 (all pre-computed by script) |
 | Timeout/retry | none | AbortController 30s + 3 retries |
 
+### Semantic Anchors (semanticAnchors in ProjectDraftData)
+
+Скрипт предоставляет LLM семантические якоря для точного сопоставления транскрипта с проектами:
+
+- **issueIdentifiers** — идентификаторы задач проекта (FZ-230, EQV-45). Самый надёжный способ привязки: упоминание идентификатора в транскрипте однозначно указывает на проект.
+- **participantNames** — имена участников проекта (из assignees задач, зарезолвленные через name-mapping). Используются как вторичный критерий — только в сочетании с контекстом проекта.
+- **recentUpdateKeywords** — ключевые слова из последних 3 апдейтов (uppercase-термины, дефисные слова, подчёркивания). Помогают различать проекты с похожей тематикой.
+
 ### Transcript Matching Strategy
 
-LLM сопоставляет transcript с проектами:
+LLM сопоставляет transcript с проектами по приоритету (Шаги A–E, подробно в `SKILL.md`):
 
-1. **Поиск по названию:** ищет упоминания `projectName` в transcript (включая сокращения, аббревиатуры)
-2. **Семантический поиск:** ищет упоминания задач (identifier "MGN-123", ключевые фразы из `updateHistory`)
-3. **Имена участников:** ищет упоминания lead/участников проекта
-4. **Project not discussed:** если в transcript нет упоминаний → `health = previousHealth` или `onTrack`, блок "Девсинк" = "Проект не обсуждался на встрече."
+1. **Шаг A — `meeting.chapters` (приоритет):** Read AI уже разметил встречу по темам. LLM сопоставляет `chapters[i].title`/`summary` с `projectName` / `projectContext.activeIssueTitles` / `leadFullName`. Это **главный** источник — экономит LLM работу по сегментации.
+
+2. **Шаг B — `semanticAnchors.issueIdentifiers` + `transcriptLines`:** для каждого проекта ищет реплики с упоминанием `FZ-230`, `EQV-45` и т.д. Соседние реплики (тот же спикер / реплика-ответ) с высокой вероятностью тоже относятся к проекту. Расширяет окно на 1-2 реплики.
+
+3. **Шаг C — `semanticAnchors.participantNames` (вторичный):** в окне реплик проверяет доминирующего спикера. Спикер ≠ привязка (человек может обсуждать несколько проектов), но сильный сигнал в сочетании с тематикой.
+
+4. **Шаг D — фильтрация:** каждое предложение «Девсинк» должно однозначно относиться к `projectName`. Не уверен — выкинь.
+
+5. **Шаг E — fallback:** если `transcriptLines === null` (только строковый `transcript` от legacy-флоу), LLM использует regex-поиск по `semanticAnchors.issueIdentifiers` + `participantNames` + `recentUpdateKeywords` в строке. Будь ещё осторожнее с фильтрацией.
+
+6. **Project not discussed:** если ни один шаг не дал соответствия → `health = previousHealth` или `onTrack`, блок "Девсинк" = "Проект не обсуждался на встрече."
+
+### Structured Transcript (`transcriptLines`)
+
+Скрипт парсит Read AI `transcript.turns` в массив `transcriptLines`:
+- Каждая реплика: `{ index, speaker, text, startMs, endMs }`.
+- Хронологический порядок (Read AI отдаёт в обратном — скрипт переворачивает).
+- Фильтрует пустые реплики.
+- `UNKNOWN_SPEAKER` сохраняется как есть (LLM не должен присваивать имена).
+
+Преимущества перед плоской строкой:
+- LLM видит спикеров → может точнее сопоставлять с `semanticAnchors.participantNames`.
+- LLM может «сослаться» на конкретные реплики при сопоставлении (Шаг B/C).
+- Self-verification (Проверка 5) может проверить привязку предложения к реплике.
+
+### Project Context (`projectContext`)
+
+Шпаргалка по проекту — LLM одним взглядом понимает, о чём проект:
+- `name`, `leadFullName`.
+- `activeIssueTitles` — массив `{identifier, title}` (до 15 задач), LLM видит тематику.
+- `activeIssueCount`.
+- `recentUpdateHeadlines` — первые ~100 символов последних 3 апдейтов (с обрезкой по границе слова, без markdown).
+
+Используется в Шаге A: при сопоставлении `chapters[]` с проектами LLM сравнивает `chapters[i].title`/`summary` с `activeIssueTitles` и `recentUpdateHeadlines` — это даёт более надёжную привязку, чем только по `projectName`.
+
+### Self-Verification Pass
+
+После написания черновиков LLM выполняет обязательную проверку:
+1. **Нет чужого контента:** каждое предложение однозначно относится к проекту?
+2. **Нет дублей:** одно и то же описание не попало в два проекта?
+3. **Полнота:** все фрагменты обсуждения проекта объединены?
+4. **Терминология:** идентификаторы и аббревиатуры написаны корректно?
 
 ### Health Determination Logic
 
